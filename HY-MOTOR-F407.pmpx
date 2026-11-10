@@ -83,7 +83,7 @@
 			<member name="unit" type="string">unit</member>
 			<member name="period" type="sint32">100</member>
 			<member name="address" type="string">iTimeTask0</member>
-			<member name="last_addr" type="uint32">0x2000A854</member>
+			<member name="last_addr" type="uint32">0x2000A858</member>
 			<member name="byte_size" type="sint32">2</member>
 			<member name="description" type="string"/>
 			<member name="comment" type="string"/>
@@ -1455,7 +1455,7 @@
 			<member name="unit" type="string">unit</member>
 			<member name="period" type="sint32">100</member>
 			<member name="address" type="string">PositionRun</member>
-			<member name="last_addr" type="uint32">0x2000A850</member>
+			<member name="last_addr" type="uint32">0x2000A854</member>
 			<member name="byte_size" type="sint32">2</member>
 			<member name="description" type="string"/>
 			<member name="comment" type="string"/>

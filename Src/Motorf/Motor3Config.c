@@ -132,8 +132,40 @@ void MotorEncoderIoFunc(u16 num, u16 *pData)
 }
 
 //================================================================================================
+/* 库输出的 PWM 占空比以 CyclePWMVal(period_pulse_val = 5760) 为满量程，
+   方向位=1 时用 "CyclePWMVal - duty" 做反向映射；但 TIM2/TIM3 的实际 PWM
+   周期是 ARR+1 = 3529 / 3001。未缩放时反向象限的 CCR 会 >= ARR，PWM1
+   模式下输出恒高 -> 该相整个半周期没有驱动电流 -> 电流矢量塌陷 -> 抖动。
+   这里按各轴定时器的真实周期做一次线性映射，两轴电流幅值也自动一致。
+   注意：调大 set.Tao 解决不了，只会让 "5760 - duty" 更大、更接近恒高。 */
+static u16 PwmScaleToTimer(u16 duty, TIM_TypeDef *tim)
+{
+    u32 period = (u32)tim->ARR + 1u;
+    u32 scaled = ((u32)duty * period) / CyclePWMVal;
+    if (scaled > period)  scaled = period;
+    return (u16)scaled;
+}
+
 void MotorPwnDutyCycle(u16 num, TimeA_type *pPwm)
 {
+    TIM_TypeDef *tim = (num == Motor1) ? TIM2 : TIM3;
+
+    /* CCR1 / CCR3 是两相的相电流占空比，按硬件周期缩放 */
+    pPwm->DutyCCR1 = PwmScaleToTimer(pPwm->DutyCCR1, tim);
+    pPwm->DutyCCR3 = PwmScaleToTimer(pPwm->DutyCCR3, tim);
+#if (PH_CONTROL != 0x01)
+    /* 4PWM 模式：CCR2 / CCR4 也是占空比 */
+    pPwm->DutyCCR2 = PwmScaleToTimer(pPwm->DutyCCR2, tim);
+    pPwm->DutyCCR4 = PwmScaleToTimer(pPwm->DutyCCR4, tim);
+#else
+    /* 2PWM+DIR 模式：CCR2 / CCR4 是 0/1 方向标志，不能缩放。
+       三相驱动输出的 4 路都是占空比，需要一并缩放。 */
+    if ((pMf+num)->MotorType == 3)
+    {
+        pPwm->DutyCCR2 = PwmScaleToTimer(pPwm->DutyCCR2, tim);
+        pPwm->DutyCCR4 = PwmScaleToTimer(pPwm->DutyCCR4, tim);
+    }
+#endif
     if ((pMf+num)->MotorType == 2)
     {     
         switch (num)
@@ -223,7 +255,7 @@ void MotorPwnDutyCycle(u16 num, TimeA_type *pPwm)
             TIM3->CCR1 = pPwm->DutyCCR1;  //三相电机PWM驱动
             TIM3->CCR2 = pPwm->DutyCCR2;
             TIM3->CCR3 = pPwm->DutyCCR3;
-            //TIM3->CCR4 = pPwm->DutyCCR4;
+            TIM3->CCR4 = pPwm->DutyCCR4;
 
 
             break;
@@ -290,7 +322,7 @@ void MotorInitFunc(void)
                 set.Jerk2   = C_Jerk2Val;    //C_Jerk2Val;    //rad/s^3    冲击力2段设置
                 set.Journey = (s32)(200*10.0F);  //250; //200*20-150;     //step 300*10-150;    行程设置
                 set.EncoderFlag = 0U;         // 0 编码器功能关闭  1打开
-                set.OverCurrThreshold = 8.7f; //过流电流A
+                //set.OverCurrThreshold = 8.7f; //过流电流A
                 set.EnPosMode = 1;        //POS MODE on
                 set.Tao   = 50;   //  1--100% 转矩百分比
             
@@ -633,10 +665,27 @@ void TEST_TiltFunc(void)
 
 void TestMotorFucn(void)   //test?
 {
-     /* 菜单正在手动控制某个轴时，不要用统一目标把它覆盖掉 */
-     if (MotorCtrlSource != MOTOR_CTRL_TEST)  return;
      static u16 iTimes = 0; 
      static u16 PositionRun;
+
+     /* ---- 目标去重（关键修复）------------------------------------------
+        本函数由 StartDefaultTask 每 osDelay(1) ≈ 1ms 调用一次，而 PositionRun
+        在 runTimesVal(5000) 拍内保持不变；默认 MOTOR_ALGO_SEL = MOTOR_ALGO_MOTORF
+        时 MotorfAlgo_PlanTargets() 是空实现，没有任何节流。
+        每拍都调 MotorfAppControlFunc() 会把同一个目标反复重新规划，轨迹时间
+        被反复归零、起点速度取 0，速度永远建不起来 —— 两轴表现为原地抖动。
+        依据：MotorManualSet() 里的 lastData[] 去重注释，以及 motorf_algo_if.c
+        中 V2_TARGET_DEADBAND / V2_REPLAN_MIN_TICKS 对同一问题的说明。
+        只在目标真正变化时下发，让电机有完整时间跑完加减速曲线。 */
+     static u16 lastTarget[MaxNumMotorVal];
+     static u8  needRefresh = 1;      /* 上电 / 退出菜单后强制重发一次 */
+
+     /* 菜单正在手动控制某个轴时，不要用统一目标把它覆盖掉 */
+     if (MotorCtrlSource != MOTOR_CTRL_TEST)
+     {
+         needRefresh = 1;              /* 恢复 TEST 后两轴重新对齐统一目标 */
+         return;
+     }
      static  u16 RunMotorMode = 1;      
      static  u8  menuDone = 0;   /* 诊断：菜单只自动进一次，用来区分"只在菜单里响"和"退出后一直响" */
      
@@ -653,8 +702,17 @@ void TestMotorFucn(void)   //test?
       
 
       
-      MotorfAppControlFunc(0, PositionRun, 1); 
-      MotorfAppControlFunc(1, PositionRun, 1); 
+      if (needRefresh || PositionRun != lastTarget[0])
+      {
+          MotorfAppControlFunc(0, PositionRun, 1);
+          lastTarget[0] = PositionRun;
+      }
+      if (needRefresh || PositionRun != lastTarget[1])
+      {
+          MotorfAppControlFunc(1, PositionRun, 1);
+          lastTarget[1] = PositionRun;
+      }
+      needRefresh = 0;
       
      if (RunMotorMode)
     {

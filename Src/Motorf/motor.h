@@ -32,7 +32,11 @@
 #define   SinAri1                    1             //数组  快速 但需要空间
 #define   SinAri2                    2             //sin() 生成算法
 
-#define  PH_CONTROL                  1             //带相位控制  适合二PWM   4PWM 不需要相位控制
+/* 0x00 = 旧 sin/cos 实验分支(库内，不可用)；0x01 = 2PWM+DIR(DRV8841 PH/EN)；
+   0x02 = 4 路互补 PWM，L6205 全桥标准接法，与三相分支同为纯查表 PWM。
+   必须与 Motorf_V2/Motorf/inc/motor.h 保持一致：库输出 4 路占空比，
+   应用侧 MotorPwnDutyCycle() 才能 4 路直给。两边不一致会导致方向脚恒低、电机抖动。 */
+#define  PH_CONTROL                  2
 
 #define    MOTOR_TYPE                3             //电机相数
 
@@ -255,9 +259,9 @@ extern DataTypeMf TimerVal;
  * paths end up with the same physical vmax / amax / jmax.
  * NOTE: MotorfDmxControlFunc scales Vtarget/Jerk1In by (301-VMaxControl)/300,
  *       so TestMotorFucn must pass notch=1 for these nominal values to apply 1:1. */
-#define MOTOR_PROFILE_VMAX_RPM      200.0f
-#define MOTOR_PROFILE_AMAX_RPMS     1200.0f
-#define MOTOR_PROFILE_JMAX_RPMS2    6000.0f
+#define MOTOR_PROFILE_VMAX_RPM      100.0f
+#define MOTOR_PROFILE_AMAX_RPMS     300.0f
+#define MOTOR_PROFILE_JMAX_RPMS2    1000.0f
 #define MOTOR_PROFILE_RPM2RADS      (2.0f * 3.14159265359f / 60.0f)
 #define MOTOR_PROFILE_VMAX_RADS     (MOTOR_PROFILE_VMAX_RPM   * MOTOR_PROFILE_RPM2RADS)
 #define MOTOR_PROFILE_AMAX_RADS2    (MOTOR_PROFILE_AMAX_RPMS  * MOTOR_PROFILE_RPM2RADS)
