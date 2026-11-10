@@ -335,7 +335,7 @@ void MotorInitFunc(void)
             //     HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_3);
         		break;
         	case Motor2:
-                set.MotorType = 3UL;
+                set.MotorType = 2UL;
 //                set.HTorque = 1.2f;  //N.M 力矩
                 set.MaxAcc  = MOTOR_PROFILE_AMAX_RADS2;   //rad/s^2
                 set.Vtarget = MOTOR_PROFILE_VMAX_RADS;   //rad/s
