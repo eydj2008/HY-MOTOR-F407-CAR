@@ -4,6 +4,9 @@
 # .workbuddy 下各轮的改动备份（本地安全网，不入库）
 .workbuddy/*backup*/
 
+# WorkBuddy 本地工作日志（仅本机留存，不入库）
+.workbuddy/memory/
+
 # 万一有工具把构建日志写到根目录
 _*.log
 
