@@ -1,0 +1,62 @@
+# ===== 临时产物（统一放 .workbuddy/tmp，不要污染工作区根目录）=====
+.workbuddy/tmp/
+
+# .workbuddy 下各轮的改动备份（本地安全网，不入库）
+.workbuddy/*backup*/
+
+# 万一有工具把构建日志写到根目录
+_*.log
+
+# 编辑器 / 系统垃圾
+.DS_Store
+Thumbs.db
+
+# ===== 编译 / 链接 / 调试产物（备份时排除）=====
+# Keil MDK 中间文件、依赖、列表、映射、带调试符号的映像
+*.o
+*.obj
+*.OBJ
+*.d
+*.dep
+*.crf
+*.lnp
+*.iex
+*.plg
+*.sfr
+*.tra
+*.lst
+*.map
+*.axf
+*.elf
+*.out
+*.sim
+*.htm
+*.bak
+*.log
+
+# Keil 个人窗口布局 / 调试会话状态（含用户名，非工程配置）
+*.uvguix.*
+*.uvgui.*
+
+# IAR EWARM 输出目录与调试浏览信息
+/EWARM/*/Obj/
+/EWARM/*/List/
+/EWARM/*/Exe/
+/EWARM/*/BrowseInfo/
+/EWARM/settings/
+/EWARM/**/*.json
+/EWARM/**/*.ninja
+/EWARM/**/*.ninja_log
+/EWARM/**/.ninja_deps
+/EWARM/**/.ninja_log
+/EWARM/**/.cache/
+*.ninja_deps
+*.ninja_log
+*.pbi
+*.dbgdt
+*.dnx
+*.wsdt
+*.crun
+*.cspy.bat
+*.cspy.ps1
+
