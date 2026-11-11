@@ -25,6 +25,7 @@
 #include "task.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "ppm_ctrl.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -299,6 +300,17 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
         /* 3. ¿ */
         HAL_UART_Receive_IT(&huart4, rx_buf, 1); // 9 λģʽ
     }
+}
+
+/* ---- DDF350 PPM 输入：PC2 / PC3 双边沿外部中断 ---- */
+void EXTI2_IRQHandler(void)
+{
+    HAL_GPIO_EXTI_IRQHandler(PPM_TH_PIN);
+}
+
+void EXTI3_IRQHandler(void)
+{
+    HAL_GPIO_EXTI_IRQHandler(PPM_ST_PIN);
 }
 
 /* USER CODE END 1 */

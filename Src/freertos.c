@@ -30,6 +30,7 @@
 #include "Menu/menu.h"
 #include "Motorf/motor3.h"
 #include "Motorf/motorf_algo_if.h"
+#include "ppm_ctrl.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -161,7 +162,11 @@ void StartDefaultTask(void *argument)
       
         ReadKEYFunc();   
       
-        TestMotorFucn();
+#if PPM_CTRL_ENABLE
+        PPM_CtrlTask1ms();        /* DDF350 PPM 差速转向 1ms 节拍 */
+#else
+        TestMotorFucn();          /* 原测试斜坡，保留便于 A/B 切换 */
+#endif
 
         /* V2 算法：目标整形 + 重规划放在任务里（中断只做推进/输出）
            MOTORF 模式下是空函数，零开销 */

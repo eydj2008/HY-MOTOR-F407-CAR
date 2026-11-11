@@ -3,6 +3,7 @@
 #include "motor.h"
 #include "motor3.h"
 #include "hardware.h"
+#include "ppm_ctrl.h"
 //#include "extern.h"
 
 /*
@@ -21,6 +22,8 @@ u16 g_EnShowData = 0;
 DataTypeMf   TstData[MaxNumTstData];   //4k
 DataTypeMf   g_ShowData = 0.0f;
 #endif
+
+static u16 iTimeTask0 = 0; 
 
 s32 BackOffsetPos[MaxNumMotorVal] =           //复位时电机偏移量
 {
@@ -68,6 +71,15 @@ u16 CheckAllMotorStopFunc(void)
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
     u16  num = 0;
+
+#if PPM_CTRL_ENABLE
+    /* PPM1/PPM2 双边沿：交给解码器，不能落进下面的编码器分支 */
+    if (GPIO_Pin == PPM_TH_PIN || GPIO_Pin == PPM_ST_PIN)
+    {
+        PPM_OnEdge(GPIO_Pin);
+        return;
+    }
+#endif
 
     switch (GPIO_Pin)
     {
@@ -663,6 +675,384 @@ void TEST_TiltFunc(void)
   return;
 }
 
+/* ============================================================================
+ * DDF350 PPM 解码 + 差速混控 + 低速平方限流
+ * 放在本文件是为了不改动 Keil/IAR 工程文件（本 .c 已在两个工程里）。
+ * ==========================================================================*/
+#if PPM_CTRL_ENABLE
+
+extern TIM_HandleTypeDef htim8;
+
+typedef struct
+{
+    volatile u16 riseCnt;      /* 上升沿时刻 TIM8->CNT */
+    volatile u16 widthUs;      /* 最近一次有效高电平脉宽 */
+    volatile u16 periodUs;     /* 相邻两个上升沿的间隔，用于核对帧率 */
+    volatile u32 edges;        /* 累计边沿数（任何一个边沿都算），用来判定中断是否进 */
+    volatile u8  started;      /* 已收到过上升沿 */
+    volatile u32 lastMs;       /* 最近一次有效脉宽时间 */
+} PpmCh_t;
+
+static PpmCh_t s_ppm[2];
+static s32     s_pos[2];
+static s8      s_lastSign[2];   /* 上一拍的方向符号，用于换向时重置引导距离 */
+static u16     s_tao[2];
+static u8      s_ppmInited;
+
+/* FreeMASTER 观察量：定义在文件作用域，确保进入 ELF 符号表 */
+volatile float g_ppmThPct;
+volatile float g_ppmStPct;
+volatile float g_ppmLpct;
+volatile float g_ppmRpct;
+volatile float g_ppmTaoL;
+volatile float g_ppmTaoR;
+volatile u16   g_ppmUs1;
+volatile u16   g_ppmUs2;
+volatile u16   g_ppmPer1;    /* PPM1 上升沿间隔 us（核对帧周期用） */
+volatile u16   g_ppmPer2;    /* PPM2 上升沿间隔 us */
+volatile u8    g_ppmLink;
+/* ---- 自检量：中断不触发时用来分清「配置没生效 / 引脚没信号」 ---- */
+volatile u16   g_ppmCfg;     /* 0x03FF = EXTI+NVIC+SYSCFG 全部就位 */
+volatile u16   g_ppmDuty1;   /* 轮询法测得的高电平占空比（千分比），不依赖中断 */
+volatile u16   g_ppmDuty2;
+volatile u32   g_ppmEdges1;  /* 中断里统计的边沿数 */
+volatile u32   g_ppmEdges2;
+/* ---- 位置环自检 ---- */
+volatile u16   g_ppmStat0;
+volatile u16   g_ppmStat1;
+volatile s32   g_ppmCur0;
+volatile s32   g_ppmCur1;
+volatile s32   g_ppmJny0;
+volatile float g_ppmVtg0;
+/* 调试直驱：非 0 时无视遥控器，用该值(-1000..+1000)当油门、转向固定 0。
+   仅用于台架自检，正常使用保持 0。用 s32 独立成字，避免被相邻变量的
+   32 位合并写入清掉（调试器只能按 32 位字写）。 */
+volatile s32   g_ppmTestCmd;
+/* 位置回绕次数：跑一会儿就"不受控"时，看这个数是否在涨 */
+volatile u16   g_ppmWrap0;
+volatile u16   g_ppmWrap1;
+
+/* 把 EXTI/NVIC/SYSCFG 的实际配置读回来：全 1(0x03FF) 才说明中断链路真的就位。
+   每一项对应一位，方便在 FreeMASTER 里直接看是哪一环掉了。 */
+static u16 PPM_CfgSnapshot(void)
+{
+    u16 f = 0;
+
+    if (EXTI->IMR  & 0x0004u)  f |= 1u << 0;                    /* line2 未屏蔽 */
+    if (EXTI->IMR  & 0x0008u)  f |= 1u << 1;                    /* line3 未屏蔽 */
+    if (EXTI->RTSR & 0x0004u)  f |= 1u << 2;                    /* line2 上升沿 */
+    if (EXTI->FTSR & 0x0004u)  f |= 1u << 3;                    /* line2 下降沿 */
+    if (EXTI->RTSR & 0x0008u)  f |= 1u << 4;                    /* line3 上升沿 */
+    if (EXTI->FTSR & 0x0008u)  f |= 1u << 5;                    /* line3 下降沿 */
+    if (NVIC->ISER[0] & (1u << EXTI2_IRQn)) f |= 1u << 6;       /* NVIC EXTI2 */
+    if (NVIC->ISER[0] & (1u << EXTI3_IRQn)) f |= 1u << 7;       /* NVIC EXTI3 */
+    if ((SYSCFG->EXTICR[0] & 0x00000F00u) == 0x00000200u) f |= 1u << 8;  /* line2 -> PC2 */
+    if ((SYSCFG->EXTICR[0] & 0x0000F000u) == 0x00002000u) f |= 1u << 9;  /* line3 -> PC3 */
+
+    return f;
+}
+
+void PPM_Init(void)
+{
+    GPIO_InitTypeDef gi = {0};
+    u8 i;
+
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    __HAL_RCC_TIM8_CLK_ENABLE();
+
+    /* TIM8 已在 MX_TIM8_Init 配好 (1MHz / ARR=0xffff)，这里只确保计数在跑 */
+    if (!(TIM8->CR1 & TIM_CR1_CEN))  HAL_TIM_Base_Start(&htim8);
+
+    gi.Pin   = PPM_TH_PIN | PPM_ST_PIN;
+    gi.Mode  = GPIO_MODE_IT_RISING_FALLING;
+    gi.Pull  = GPIO_PULLUP;
+    gi.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(PPM_GPIO_PORT, &gi);
+
+    /* 优先级 4：高于 FreeRTOS configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY(5)，
+       避免 RTOS 临界区屏蔽边沿、把脉宽测量拉偏。ISR 内不调用任何 RTOS API。 */
+    HAL_NVIC_SetPriority(EXTI2_IRQn, 4, 0);
+    HAL_NVIC_EnableIRQ(EXTI2_IRQn);
+    HAL_NVIC_SetPriority(EXTI3_IRQn, 4, 0);
+    HAL_NVIC_EnableIRQ(EXTI3_IRQn);
+
+    /* ---- 位置基准重设 ------------------------------------------------
+       库的绝对位置从 0 开始。若把目标直接放到离 0 很远的基准点，库会把
+       「当前位置 0 -> 目标」当成一次长距离定位，上电先猛跑一段。这里把
+       currPos / userPos / lastUserPos 一起搬到基准点，起点和目标重合，
+       静止起步。基准点取 MicroStepVal 的整数倍，正弦相位不变。 */
+    for (i = 0; i < MaxNumMotorVal; i++)
+    {
+        s_tao[i] = PPM_TAO_MIN;
+        s_pos[i] = PPM_POS_START;
+
+        /* 连续旋转不需要真实行程：Journey 放大到 PPM_VIRT_JOURNEY(100000)，
+           坐标范围 = MicroStepVal(2000)*100000 = 2e8 微步，满速约 200 秒才
+           碰到边界，正常使用触发不到回绕（回绕仅作安全网）。 */
+        (pMf + i)->Journey     = PPM_VIRT_JOURNEY;
+
+        (pMf + i)->currPos    = s_pos[i];
+        (pMf + i)->userPos    = s_pos[i];
+        (pMf + i)->lastUserPos = s_pos[i];
+        (pMf + i)->userPosGap = 0;
+
+        /* 绝对位置模式会跳过 MotorfDmxControlFunc()，那里才把 VSetTarget /
+           Jerk*Max 拷进 Vtarget / Jerk*In。不补种的话 Vtarget 恒为 0，
+           速度曲线输出 0 —— 目标在变但电机不动。这里无条件种一次。 */
+        (pMf + i)->Vtarget = (pMf + i)->VSetTarget;
+        (pMf + i)->Jerk1In = (pMf + i)->Jerk1Max;
+        (pMf + i)->Jerk2In = (pMf + i)->Jerk2Max;
+
+        MotorfControlFunc(i, s_pos[i]);
+    }
+    s_ppmInited = 1;
+}
+
+void PPM_OnEdge(uint16_t pin)
+{
+    PpmCh_t *c;
+    u16 now = (u16)TIM8->CNT;
+
+    if (pin == PPM_TH_PIN)      c = &s_ppm[0];
+    else if (pin == PPM_ST_PIN) c = &s_ppm[1];
+    else return;
+
+    c->edges++;                                 /* 只要中断进来就先记一笔 */
+
+    if (HAL_GPIO_ReadPin(PPM_GPIO_PORT, pin) != GPIO_PIN_RESET)
+    {
+        /* 上升沿：先算与上一个上升沿的间隔（帧周期），再记录本次时刻 */
+        if (c->started)  c->periodUs = (u16)(now - c->riseCnt);
+        else             c->started = 1;
+        c->riseCnt = now;
+    }
+    else
+    {
+        u16 w = (u16)(now - c->riseCnt);        /* u16 减法自动处理 65.5ms 回绕 */
+        if (w >= (PPM_US_MIN - PPM_US_MARGIN) &&
+            w <= (PPM_US_MAX + PPM_US_MARGIN))
+        {
+            c->widthUs = w;
+            c->lastMs  = HAL_GetTick();
+        }
+    }
+}
+
+u16 PPM_GetRawUs(u8 ch)
+{
+    return (ch < 2) ? s_ppm[ch].widthUs : PPM_US_MID;
+}
+
+u8 PPM_IsLinked(void)
+{
+    u32 t = HAL_GetTick();
+    return (u8)((t - s_ppm[0].lastMs <= PPM_TIMEOUT_MS) &&
+                (t - s_ppm[1].lastMs <= PPM_TIMEOUT_MS));
+}
+
+/* 脉宽 -> -1000..+1000，带中位死区 */
+static s16 PPM_Normalise(u16 us)
+{
+    s32 d = (s32)us - PPM_US_MID;
+    if (d > -PPM_DEADBAND_US && d < PPM_DEADBAND_US) return 0;
+    if (d >  500) d =  500;
+    if (d < -500) d = -500;
+    return (s16)(d * 2);                        /* +-500us -> +-1000 */
+}
+
+/* 目标位置接近窗口边界时整体平移坐标系（等价于「行程快满就清零」，但位置环
+   看不到跳变）。
+   要点：凡是「绝对位置量」都必须一起平移，否则节拍里的 incUserPos = userPos -
+   lastUserPos 会看到 1e8 的假跳变，把它当成人突然反向打满 → 刹车/反转，
+   表现就是「跑一会儿就不受控」。userPosGap / lastPosGap 是差值，不用动。 */
+static void PPM_WrapIfNeeded(u8 i)
+{
+    Motorf_type *p = pMf + i;
+    s32 d = 0;
+
+    if      (s_pos[i] > PPM_POS_WRAP_HI) d =  PPM_POS_WRAP_SPAN;
+    else if (s_pos[i] < PPM_POS_WRAP_LO) d = -PPM_POS_WRAP_SPAN;
+    if (d == 0) return;
+
+    s_pos[i]        -= d;
+    p->currPos      -= d;
+    p->userPos      -= d;          /* 目标位置一起搬，不能只改 s_pos */
+    p->currPosVzero -= d;
+    p->lastUserPos  -= d;          /* 关键：别让 incUserPos 跳变 */
+    p->userPosGap    = p->userPos - p->currPos;
+
+    if (i == 0)  g_ppmWrap0++;
+    else         g_ppmWrap1++;
+}
+
+/* 低速平方降流：I = MIN + (MAX-MIN)*(v/VREF)^2 ；停机用独立保持电流 */
+static void PPM_UpdateCurrent(void)
+{
+    u8 i;
+    for (i = 0; i < MaxNumMotorVal; i++)
+    {
+        Motorf_type *p = pMf + i;
+        s32  v = p->angleSinAdd;
+        u16  target;
+        float r;
+
+        if (v < 0) v = -v;
+        r = (float)v / (float)PPM_TAO_VREF;
+        if (r > 1.0f) r = 1.0f;
+
+        if (p->status == stop)
+            target = PPM_TAO_HOLD;
+        else
+            target = (u16)(PPM_TAO_MIN +
+                    (PPM_TAO_MAX - PPM_TAO_MIN) * r * r);
+
+        s_tao[i] = (u16)(((u32)s_tao[i] * (PPM_TAO_SMOOTH - 1) + target)
+                         / PPM_TAO_SMOOTH);
+        p->taoPercent = s_tao[i];
+
+        if (i == 0)  g_ppmTaoL = (float)s_tao[i];
+        else         g_ppmTaoR = (float)s_tao[i];
+    }
+}
+
+
+
+//==============================================================================
+void PPM_CtrlTask1ms(void)
+{
+    s16 th, st, l, r;
+    u8  i;
+    static u16 hiCnt[2];
+    static u16 smpCnt;
+    
+    
+    if (++iTimeTask0 > 100)  iTimeTask0 = 0;
+
+    if (!s_ppmInited)  PPM_Init();
+
+    /* 配置自检 + 轮询法占空比：不依赖中断，用来判断信号到底有没有到引脚。
+       若 g_ppmEdges 一直是 0 但 g_ppmDuty 在 100 上下跳动 —— 信号到了、中断没进；
+       若 g_ppmDuty 恒为 0 或 1000 —— 引脚上没有信号（查接线/引脚）。 */
+    g_ppmCfg = PPM_CfgSnapshot();
+    if (HAL_GPIO_ReadPin(PPM_GPIO_PORT, PPM_TH_PIN) != GPIO_PIN_RESET) hiCnt[0]++;
+    if (HAL_GPIO_ReadPin(PPM_GPIO_PORT, PPM_ST_PIN) != GPIO_PIN_RESET) hiCnt[1]++;
+    if (++smpCnt >= 500)
+    {
+        g_ppmDuty1 = (u16)(((u32)hiCnt[0] * 1000u) / smpCnt);
+        g_ppmDuty2 = (u16)(((u32)hiCnt[1] * 1000u) / smpCnt);
+        hiCnt[0] = hiCnt[1] = 0;
+        smpCnt = 0;
+    }
+
+    /* FreeMASTER 观察量：原始脉宽、帧周期、边沿数与链路状态 */
+    g_ppmEdges1 = s_ppm[0].edges;
+    g_ppmEdges2 = s_ppm[1].edges;
+    g_ppmUs1  = s_ppm[0].widthUs;
+    g_ppmUs2  = s_ppm[1].widthUs;
+    g_ppmPer1 = s_ppm[0].periodUs;
+    g_ppmPer2 = s_ppm[1].periodUs;
+    g_ppmLink = PPM_IsLinked() ? 1u : 0u;
+
+    if (!g_ppmLink)
+    {
+        th = 0; st = 0;                 /* 失控保护：目标不再前进，电机自然减速停 */
+    }
+    else
+    {
+        th = PPM_Normalise(s_ppm[0].widthUs);   /* PPM1 油门 */
+        st = PPM_Normalise(s_ppm[1].widthUs);   /* PPM2 转向 */
+    }
+
+    /* 台架直驱注入：非 0 时改用该值当油门，转向 0（仅调试用） */
+    if (g_ppmTestCmd != 0)
+    {
+        th = (s16)g_ppmTestCmd;
+        st = 0;
+    }
+
+    /* 差速混控：左轮 = 油门+转向，右轮 = 油门-转向 */
+    l = th + st;
+    r = th - st;
+    /* 等比缩放限幅：两轴合起来超过 100% 时按最大轴缩回去，
+       保证 |l|、|r| 都不超过 100%，同时不破坏左右轮的速度比例
+       （直接削顶会把转向比压掉，满油门+满舵时车反而变直）。 */
+    {
+        s16 aL = (l < 0) ? (s16)(-l) : l;
+        s16 aR = (r < 0) ? (s16)(-r) : r;
+        s16 aM = (aL > aR) ? aL : aR;
+        if (aM > 1000)
+        {
+            l = (s16)((s32)l * 1000 / aM);
+            r = (s16)((s32)r * 1000 / aM);
+        }
+    }
+
+    /* 归一化量 -1000..+1000 -> 百分比 -100.0%..+100.0% */
+    g_ppmThPct = (float)th / 10.0f;
+    g_ppmStPct = (float)st / 10.0f;
+    g_ppmLpct  = (float)l  / 10.0f;
+    g_ppmRpct  = (float)r  / 10.0f;
+
+    for (i = 0; i < MaxNumMotorVal; i++)
+    {
+        Motorf_type *p   = pMf + i;
+        /* 左右电机背对背安装：前进时一台正转、一台反转。
+           l/r 是「轮子前进方向」的速度，这里再乘安装方向得到电机指令。 */
+        s32   cmd = (i == 0) ? (s32)(PPM_DIR_M1 * (s32)l)
+                             : (s32)(PPM_DIR_M2 * (s32)r);
+        s8    sgn = (cmd > 0) ? 1 : ((cmd < 0) ? -1 : 0);
+        float dpos = (float)cmd * (float)PPM_MAX_USTEP_PER_S
+                     / 1000.0f / 1000.0f;      /* 1ms 内的微步增量 */
+
+        /* 松杆/换向：目标立刻拉回当前位置，否则要先把 LEAD 那段"跑完"才停 */
+        if (sgn == 0 || sgn != s_lastSign[i])
+        {
+            s_pos[i] = p->currPos;
+        }
+        s_lastSign[i] = sgn;
+
+        /* 只维持固定的引导距离，不再无限累积：
+           引导距离 < 刹车距离时库会一直判"该减速"，表现为低速爬行/一顿一顿；
+           引导距离太大又会让松杆后滑行过久，所以卡在 LEAD。 */
+        if (sgn > 0 && (s_pos[i] - p->currPos) <  (s32)PPM_LEAD)
+            s_pos[i] += (s32)(dpos + 0.5f);
+        else if (sgn < 0 && (s_pos[i] - p->currPos) > -(s32)PPM_LEAD)
+            s_pos[i] += (s32)(dpos - 0.5f);
+
+        /* 位置模式里车速由 Vtarget 决定：按杆量线性给期望速度。
+           Vtarget / Jerk*In 库只在 MotorfDmxControlFunc() 里赋值，而绝对位置
+           模式会跳过它，所以必须在这里自己维护。 */
+        if (sgn != 0)
+        {
+            float s = (float)((cmd < 0) ? -cmd : cmd) / 1000.0f;
+            if (s < 0.05f)  s = 0.05f;              /* 起步别给 0，否则不加速 */
+            p->Vtarget = p->VSetTarget * s;
+            p->Jerk1In = p->Jerk1Max;
+            p->Jerk2In = p->Jerk2Max;
+        }
+        else if (p->status == stop)
+        {
+            p->Vtarget = p->VSetTarget;
+            p->Jerk1In = p->Jerk1Max;
+            p->Jerk2In = p->Jerk2Max;
+        }
+
+        PPM_WrapIfNeeded(i);
+        MotorfControlFunc(i, s_pos[i]);
+    }
+
+    /* 位置环自检：电机不动时先看 status 是否卡在非 stop、currPos 有没有变化 */
+    g_ppmStat0 = (u16)(pMf + 0)->status;
+    g_ppmStat1 = (u16)(pMf + 1)->status;
+    g_ppmCur0  = (pMf + 0)->currPos;
+    g_ppmCur1  = (pMf + 1)->currPos;
+    g_ppmJny0  = (pMf + 0)->Journey;
+    g_ppmVtg0  = (float)(pMf + 0)->Vtarget;
+
+    PPM_UpdateCurrent();
+}
+#endif  /* PPM_CTRL_ENABLE */
+
 void TestMotorFucn(void)   //test?
 {
      static u16 iTimes = 0; 
@@ -693,11 +1083,15 @@ void TestMotorFucn(void)   //test?
       //delayms(100);
 #if 1  
       static u16 i = 0; 
-      static u16 iTimeTask0 = 0; 
+      
       static  u16   runTimesVal= 5000;   
       static u16 PositionInc  = 10;
       
-      iTimeTask0++;
+      
+      
+      
+      
+      if (++iTimeTask0 > 100)  iTimeTask0 = 0;
       
       
 
