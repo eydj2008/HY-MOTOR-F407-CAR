@@ -329,10 +329,13 @@ void MotorInitFunc(void)
                 set.MotorType = 2UL;   //2相步进电机
 //                set.HTorque = 1.2f;  //N.M 力矩 1.0f*N 变速省力 增大力矩
                 set.MaxAcc  = MOTOR_PROFILE_AMAX_RADS2; //1200;  //1800.00f;  //rad/s^2  最大加速度
-                set.Vtarget = MOTOR_PROFILE_VMAX_RADS;  //1200rpm/9.55=rad  MaxVtargetVal; //30 rad/s  = 286 RPM    最高速度设置   MaxVtargetVal==35.0
+                /* 注意：PPM 模式下这个值会被 PPM_Init() 用 PPM_MAX_RPM 覆盖，
+                   只有 PPM_CTRL_ENABLE=0（TestMotorFucn 测试路径）时才真正生效。
+                   两处都保留是有意的：共享 profile 不动，PPM 用自己的最高速。 */
+                set.Vtarget = MOTOR_PROFILE_VMAX_RADS;  //共享 profile 100 RPM = 10.47 rad/s
                 set.Jerk1   = C_Jerk1Val;    //C_Jerk1Val;    //rad/s^3    冲击力1段设置
                 set.Jerk2   = C_Jerk2Val;    //C_Jerk2Val;    //rad/s^3    冲击力2段设置
-                set.Journey = (s32)(200*10.0F);  //250; //200*20-150;     //step 300*10-150;    行程设置
+                set.Journey = (s32)(200*50);  //250; //200*20-150;     //step 300*10-150;    行程设置
                 set.EncoderFlag = 0U;         // 0 编码器功能关闭  1打开
                 //set.OverCurrThreshold = 8.7f; //过流电流A
                 set.EnPosMode = 1;        //POS MODE on
@@ -350,10 +353,10 @@ void MotorInitFunc(void)
                 set.MotorType = 2UL;
 //                set.HTorque = 1.2f;  //N.M 力矩
                 set.MaxAcc  = MOTOR_PROFILE_AMAX_RADS2;   //rad/s^2
-                set.Vtarget = MOTOR_PROFILE_VMAX_RADS;   //rad/s
+                set.Vtarget = MOTOR_PROFILE_VMAX_RADS;   //rad/s（PPM 模式下同 Motor1，被 PPM_MAX_RPM 覆盖）
                 set.Jerk1   = C_Jerk1Val;   //rad/s^3
                 set.Jerk2   = C_Jerk2Val;   //rad/s^3
-                set.Journey = (s32)(300*20);  //step = 300step pr
+                set.Journey = (s32)(200*50);  //step = 300step pr
                 set.EncoderFlag = 0;
                 set.EnPosMode = 1;        //POS MODE on
                 set.Tao   = 50;   //  1--100%
@@ -695,7 +698,7 @@ typedef struct
 
 static PpmCh_t s_ppm[2];
 static s32     s_pos[2];
-static s8      s_lastSign[2];   /* 上一拍的方向符号，用于换向时重置引导距离 */
+static u16     s_idleCnt[2];    /* 停止保持计数，用于停稳后归零位置基准 */
 static u16     s_tao[2];
 static u8      s_ppmInited;
 
@@ -786,9 +789,9 @@ void PPM_Init(void)
         s_tao[i] = PPM_TAO_MIN;
         s_pos[i] = PPM_POS_START;
 
-        /* 连续旋转不需要真实行程：Journey 放大到 PPM_VIRT_JOURNEY(100000)，
-           坐标范围 = MicroStepVal(2000)*100000 = 2e8 微步，满速约 200 秒才
-           碰到边界，正常使用触发不到回绕（回绕仅作安全网）。 */
+        /* 连续旋转不需要真实行程：Journey 放大到 PPM_VIRT_JOURNEY(200000)，
+           坐标范围 = MicroStepVal(2000)*200000 = 4e8 微步，270 RPM 下约 74 秒
+           才碰到边界，正常试车触发不到回绕（回绕仅作安全网）。 */
         (pMf + i)->Journey     = PPM_VIRT_JOURNEY;
 
         (pMf + i)->currPos    = s_pos[i];
@@ -796,12 +799,24 @@ void PPM_Init(void)
         (pMf + i)->lastUserPos = s_pos[i];
         (pMf + i)->userPosGap = 0;
 
+        /* PPM 模式的最高轮速：直接改库的目标速度，不动 set.Vtarget，
+           免得连带改掉 TestMotorFucn 的测试斜坡（共享 profile 保持 100 RPM）。 */
+        (pMf + i)->VSetTarget = (DataTypeMf)(PPM_MAX_RPM * MOTOR_PROFILE_RPM2RADS);
+
+        /* ACC / JERK 也做成 PPM 专用（默认值与共享 profile 相同，行为不变）。
+           注意 maxAccHard 必须跟着一起设：刹车距离判据用的是它，
+           只改 maxAcc 会让"来不来得及减速"的判断和实际加减速能力不一致。 */
+        (pMf + i)->maxAcc     = (DataTypeMf)(PPM_ACC_RPMS  * MOTOR_PROFILE_RPM2RADS);
+        (pMf + i)->maxAccHard = (pMf + i)->maxAcc;
+        (pMf + i)->Jerk1Max   = (DataTypeMf)(PPM_JERK_RPMS2 * MOTOR_PROFILE_RPM2RADS);
+        (pMf + i)->Jerk2Max   = (pMf + i)->Jerk1Max;
+        (pMf + i)->Jerk1In    = (pMf + i)->Jerk1Max;
+        (pMf + i)->Jerk2In    = (pMf + i)->Jerk2Max;
+
         /* 绝对位置模式会跳过 MotorfDmxControlFunc()，那里才把 VSetTarget /
            Jerk*Max 拷进 Vtarget / Jerk*In。不补种的话 Vtarget 恒为 0，
            速度曲线输出 0 —— 目标在变但电机不动。这里无条件种一次。 */
         (pMf + i)->Vtarget = (pMf + i)->VSetTarget;
-        (pMf + i)->Jerk1In = (pMf + i)->Jerk1Max;
-        (pMf + i)->Jerk2In = (pMf + i)->Jerk2Max;
 
         MotorfControlFunc(i, s_pos[i]);
     }
@@ -860,10 +875,27 @@ static s16 PPM_Normalise(u16 us)
     return (s16)(d * 2);                        /* +-500us -> +-1000 */
 }
 
+/* 把一段行程归零：所有绝对位置量一起搬到基准点，正弦相位 Pointer 不动
+   （Pointer 是库自己按 angleSinAdd 累加的，跟 currPos 无关）。
+   效果等价于「停车时把当前位置和目标位置清 0」，但位置环看不到一次大跳变，
+   不会像直接写 0 那样被判成"操作者突然反向打满"而刹车。 */
+static void PPM_ResetPos(u8 i)
+{
+    Motorf_type *p = pMf + i;
+
+    s_pos[i]        = PPM_POS_START;
+    p->currPos      = PPM_POS_START;
+    p->userPos      = PPM_POS_START;
+    p->lastUserPos  = PPM_POS_START;
+    p->currPosVzero = PPM_POS_START;
+    p->userPosGap   = 0;
+    p->lastPosGap   = 0;
+}
+
 /* 目标位置接近窗口边界时整体平移坐标系（等价于「行程快满就清零」，但位置环
    看不到跳变）。
    要点：凡是「绝对位置量」都必须一起平移，否则节拍里的 incUserPos = userPos -
-   lastUserPos 会看到 1e8 的假跳变，把它当成人突然反向打满 → 刹车/反转，
+   lastUserPos 会看到 2e8 的假跳变，把它当成人突然反向打满 → 刹车/反转，
    表现就是「跑一会儿就不受控」。userPosGap / lastPosGap 是差值，不用动。 */
 static void PPM_WrapIfNeeded(u8 i)
 {
@@ -970,12 +1002,55 @@ void PPM_CtrlTask1ms(void)
         st = 0;
     }
 
-    /* 差速混控：左轮 = 油门+转向，右轮 = 油门-转向 */
+#if PPM_STEER_ONLY_BOOST
+    /* 转向混控：原地一正一反，行驶中只加速外侧 -------------------------------
+       两种行为按油门大小连续过渡，切换点不顿：
+         |th| 很小（原地打舵）-> 对称差速，一正一反，绕车体中心原地转
+         |th| 够大（行驶中）  -> 只加速外侧，内侧保持基础速度，车不减速
+       drag 是「内侧要让出多少」：原地时 = |st|（让到反方向，形成一正一反），
+       油门越大让得越少，|th| ≥ PPM_PIVOT_RAMP 时完全不让。
+
+       ★ 关键：外侧轮的叠加方向必须跟「油门方向」走，不能跟 st 的符号走。
+         前进(th>0)时外侧更快 = th + |st|；倒车(th<0)时外侧更负 = th - |st|。
+         这里用 dirTh 统一，th=0 时按前进处理。
+         否则 st>0 和 st<0 会算出同一组 l/r（左右舵效果相同），
+         表现就是「左右转两台电机始终一个方向」。 */
+    {
+        s16 stMag = (st < 0) ? (s16)(-st) : st;
+        s16 ath   = (th < 0) ? (s16)(-th) : th;
+        s32 dirTh = (th < 0) ? -1 : 1;      /* 油门方向，th=0 时算前进 */
+        s32 drag  = 0;
+        s32 out, inn;
+
+        if (ath < (s16)PPM_PIVOT_RAMP)
+            drag = (s32)stMag * (s32)((s16)PPM_PIVOT_RAMP - ath) / (s32)PPM_PIVOT_RAMP;
+
+        out = (s32)th + dirTh * (s32)stMag;     /* 外侧轮：在油门方向上再加一档 */
+        inn = (s32)th - drag;                   /* 内侧轮：原地时让到反方向 */
+
+        if (out > 1000)                         /* 前进方向顶到满速 */
+        {
+            inn -= (out - 1000);                /* 溢出量从内侧扣，差速不丢 */
+            out  = 1000;
+        }
+        else if (out < -1000)                   /* 倒车方向顶到满速 */
+        {
+            inn -= (out + 1000);
+            out  = -1000;
+        }
+
+        /* st>0 = 右转 -> 左轮是外侧；st<0 = 左转 -> 右轮是外侧 */
+        if (st >= 0) { l = (s16)out; r = (s16)inn; }
+        else         { l = (s16)inn; r = (s16)out; }
+    }
+#else
+    /* 传统对称差速：左轮 = 油门+转向，右轮 = 油门-转向，打舵必然减速 */
     l = th + st;
     r = th - st;
-    /* 等比缩放限幅：两轴合起来超过 100% 时按最大轴缩回去，
-       保证 |l|、|r| 都不超过 100%，同时不破坏左右轮的速度比例
-       （直接削顶会把转向比压掉，满油门+满舵时车反而变直）。 */
+#endif
+
+    /* 等比缩放限幅（对称差速时才会触发）：超出 100% 按最大轴整体缩回，
+       保证 |l|、|r| 都不超 100%，又不破坏左右轮速度比例。 */
     {
         s16 aL = (l < 0) ? (s16)(-l) : l;
         s16 aR = (r < 0) ? (s16)(-r) : r;
@@ -1001,23 +1076,40 @@ void PPM_CtrlTask1ms(void)
         s32   cmd = (i == 0) ? (s32)(PPM_DIR_M1 * (s32)l)
                              : (s32)(PPM_DIR_M2 * (s32)r);
         s8    sgn = (cmd > 0) ? 1 : ((cmd < 0) ? -1 : 0);
-        float dpos = (float)cmd * (float)PPM_MAX_USTEP_PER_S
-                     / 1000.0f / 1000.0f;      /* 1ms 内的微步增量 */
 
-        /* 松杆/换向：目标立刻拉回当前位置，否则要先把 LEAD 那段"跑完"才停 */
-        if (sgn == 0 || sgn != s_lastSign[i])
+        if (sgn == 0)
         {
+            /* 松杆/停止：目标 = 当前位置，库按 maxAcc 自己刹车 */
             s_pos[i] = p->currPos;
-        }
-        s_lastSign[i] = sgn;
 
-        /* 只维持固定的引导距离，不再无限累积：
-           引导距离 < 刹车距离时库会一直判"该减速"，表现为低速爬行/一顿一顿；
-           引导距离太大又会让松杆后滑行过久，所以卡在 LEAD。 */
-        if (sgn > 0 && (s_pos[i] - p->currPos) <  (s32)PPM_LEAD)
-            s_pos[i] += (s32)(dpos + 0.5f);
-        else if (sgn < 0 && (s_pos[i] - p->currPos) > -(s32)PPM_LEAD)
-            s_pos[i] += (s32)(dpos - 0.5f);
+            /* 停稳后把整段行程归零，等于每次停车都重新开一段循环：
+               绝对位置不会越跑越大，位置环也从干净状态起步。这就是
+               「停止时把当前位置和目标位置清 0」的等效实现 —— 但不直接
+               写 0，而是把 currPos/userPos/lastUserPos 一起搬到基准点，
+               基准点是 MicroStepVal 的整数倍，正弦相位不受影响
+               （Pointer 由库自己按 angleSinAdd 累加，本来就不看 currPos）。 */
+            if (p->status == stop)
+            {
+                if (++s_idleCnt[i] >= PPM_IDLE_RESET_MS)
+                {
+                    s_idleCnt[i] = 0;
+                    PPM_ResetPos(i);
+                }
+            }
+            else
+            {
+                s_idleCnt[i] = 0;
+            }
+        }
+        else
+        {
+            s_idleCnt[i] = 0;
+
+            /* 目标位置始终跟住「当前位置 + LEAD」，而不是每拍累加 dpos：
+               小杆量时 dpos 很小，攒不够 LEAD 库会判「已到位」而走走停停；
+               直接跟住就不会有这个问题，车速完全由 Vtarget 决定。 */
+            s_pos[i] = p->currPos + (s32)sgn * (s32)PPM_LEAD;
+        }
 
         /* 位置模式里车速由 Vtarget 决定：按杆量线性给期望速度。
            Vtarget / Jerk*In 库只在 MotorfDmxControlFunc() 里赋值，而绝对位置

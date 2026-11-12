@@ -55,7 +55,7 @@ u16 TimerPeriod  = 0;
 
 //TIM1   35+1 0.5us
 u16 TIM1CCR1_Val    = 200; //us
-u16 TIM1CCR2_Val    = 300;
+u16 TIM1CCR2_Val    = 100;    // 电机控制节拍 us —— 必须等于 motor.h 的 TimerVal*1e6
 u16 TIM1CCR3_Val    = 500;    //M X 20000
 u16 TIM1CCR4_Val    = 1000;    //M Y
 

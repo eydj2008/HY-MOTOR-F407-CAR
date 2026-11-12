@@ -37,37 +37,85 @@
 #define PPM_DEADBAND_US          25           /* 中位死区，防抖 */
 #define PPM_TIMEOUT_MS           100          /* 丢信号 >100ms -> 停车 */
 
-/* 满杆轮速（微步/秒）。这里只表示「目标位置的推进速率上限」，
-   必须比电机实际最高速大，否则引导距离涨不满。实际车速由 Vtarget 决定。 */
-#define PPM_MAX_USTEP_PER_S      2000000L
+/* ---- 车速 ----------------------------------------------------------------
+   PPM 模式下的最高轮速，直接写入库的 VSetTarget（不走 set.Vtarget，
+   免得连带改掉 TestMotorFucn 的测试斜坡）。
+   270 RPM 实测满速丢步（4 节锂电满电 16.8V / 标称 14.8V），已在矩频拐点外，
+   之后依次调到 180 / 150 / 130。再往上提之前先确认同电压下满杆不丢步。 */
+#define PPM_MAX_RPM              110.0f
+
+/* ---- 加速度 / 加加速度（PPM 专用）----------------------------------------
+   默认值与 motor.h 里的共享 profile 一致（300 RPM/s、1000 RPM/s²），
+   这两个可以单独调 PPM 这条路径而不影响 TestMotorFucn 和 V2 库。
+   遇到起步丢步、齿轮打滑、车身点头，优先降 PPM_ACC_RPMS（比如 200）；
+   觉得起步/停车太"软"，可以适当加大，但同时要看刹车距离够不够 LEAD。
+   2026-11-12 用户把 JERK 从 1000 降到 500（起停更柔和）。 */
+#define PPM_ACC_RPMS             300.0f       /* rad/s² = 300*2π/60 = 31.4 */
+#define PPM_JERK_RPMS2           800.0f       /* rad/s³ = 500*2π/60 = 52.4 */
+
+/* 满杆轮速（微步/秒）。2026-11-12 起位置目标改成直接跟住 currPos+LEAD，
+   不再靠它累加，所以这个宏已不参与控制，仅作为"电机能力上限"的记录保留：
+   库标尺 1 转 = 60 万微步，130 RPM = 2.17 转/s = 1.3e6 微步/s。 */
+#define PPM_MAX_USTEP_PER_S      8000000L
 
 /* 引导距离（微步）：目标位置始终领先当前位置这么多。
-   必须大于该速度下的刹车距离，否则库会一直判"该减速了"→ 低速爬行/一顿一顿；
-   满速刹车距离约 17 万微步（v=1e6 微步/s，a=3e6 微步/s²），取 60 万留足余量。 */
-#define PPM_LEAD                 600000L
+   必须大于该速度下的刹车距离，否则库会一直判"该减速了"→ 低速爬行/一顿一顿。
+   刹车距离 ≈ v²/(2a)：130 RPM 时 v=1.3e6 微步/s、a=3e6 微步/s²，
+   算得约 2.8e5 微步（0.47 转），取 3e6 留 10 倍以上余量。
+   松杆时目标会立刻拉回当前位置，所以 LEAD 大不会造成滑行。 */
+#define PPM_LEAD                 3000000L
 
-/* 低速限流：I = MIN + (MAX-MIN) * (v/VREF)^2，停机时给独立保持电流 */
-#define PPM_TAO_MIN              20
-#define PPM_TAO_MAX              50
-#define PPM_TAO_HOLD             45
-#define PPM_TAO_VREF             300          /* angleSinAdd 归一化基准 */
+/* 低速限流：I = MIN + (MAX-MIN) * (v/VREF)^2，停机时给独立保持电流。
+   VREF 取满速时 angleSinAdd 的量级。sinadd = v/2π × 60万微步 × timermsVal，
+   节拍 100us 时系数是 9.55，150 RPM(15.7rad/s) 约 150。
+   最高速或节拍一改这里必须跟着改，否则电流曲线整段跑偏
+   （VREF 偏大 → 同转速电流偏小，会觉得没劲）。
+
+   2026-11-12 用户要求「电流加大一倍」（原来 MIN20/MAX50/HOLD45）：
+   算下来满速相电流翻倍。注意 42 步进额定一般 1.5~2A，100% 已到顶：
+   发热会明显上升，且磁路饱和后高速反而更容易丢步 —— 若加了电流仍丢步，
+   说明是电压/转速问题而不是电流不足，应把 TAO_MAX 退回 70~80。 */
+#define PPM_TAO_MIN              40
+#define PPM_TAO_MAX              100
+#define PPM_TAO_HOLD             90
+#define PPM_TAO_VREF             130          /* angleSinAdd 归一化基准（100us 节拍下 130RPM≈130） */
 #define PPM_TAO_SMOOTH           4            /* 一阶平滑分母，越大越缓 */
 
 /* 电机安装方向：左右电机背对背，前进时一台正转一台反转。
-   这里定义「前进」时每台电机相对轮速指令的符号，实测反了就把 +1/-1 对调。 */
-#define PPM_DIR_M1               (+1)         /* 左电机 */
-#define PPM_DIR_M2               (-1)         /* 右电机（背对背，取反） */
+   这两个符号整体取反 = 前进/后退互换，**同时转向也会跟着反过来**
+   （"左轮外侧"的物理含义随行进方向变了），所以一处改动解决两件事。
+   2026-11-12 实测：原来 (+1,-1) 时前后和左右都是反的，整体改到 (-1,+1)。 */
+#define PPM_DIR_M1               (-1)         /* 左电机 */
+#define PPM_DIR_M2               (+1)         /* 右电机（背对背，与 M1 相反） */
 
-/* 绝对位置的虚拟行程：连续旋转不需要真实行程，把 Journey 放大到 100000，
-   坐标范围 = MicroStepVal(2000)*100000 = 2e8 微步。
-   跑满速约 200 秒才会碰到一次边界，正常使用根本触发不到回绕（仅作安全网）。 */
-#define PPM_VIRT_JOURNEY         100000L
+/* 转向混控方式：
+   1 = 原地打舵一正一反，行驶中只加速外侧（不减速）—— 当前使用
+   0 = 全程传统对称差速（外侧加速、内侧减速，打舵必然减速） */
+#define PPM_STEER_ONLY_BOOST     1
 
-/* 回绕窗口：LO/HI 是 MicroStepVal 的整数倍，平移时正弦相位不变 */
-#define PPM_POS_WRAP_LO          50000000L
-#define PPM_POS_WRAP_HI          150000000L
-#define PPM_POS_WRAP_SPAN        100000000L
-#define PPM_POS_START            100000000L   /* 上电基准，两侧各留 1e8 余量 */
+/* 原地/行驶的过渡油门：|油门| < 该值时内侧轮按比例让到反方向（形成一正一反
+   的原地转），超过该值则完全不让、只加速外侧。200 = 20% 油门。
+   取小一点：原地转向更灵敏；取大一点：起步时更容易保持不减速。 */
+#define PPM_PIVOT_RAMP           200
+
+/* 停稳多少 ms 后把整段行程位置归零（重新开一段循环）。
+   太小学刚停车就跳基准，可能和刹车尾段打架；太大则失去了"每次停车都从
+   干净状态起步"的意义。300ms 足够库真正停下来（status==stop）。 */
+#define PPM_IDLE_RESET_MS        300
+
+/* 绝对位置的虚拟行程：连续旋转不需要真实行程，把 Journey 放大到 200000，
+   坐标范围 = MicroStepVal(2000)*200000 = 4e8 微步。
+   270 RPM 下从窗口边界跑到边界约 74 秒，正常试车触发不到回绕（仅作安全网）。
+   注意不能无限放大：坐标是 s32，且库内部用 float 换算，2e8 量级精度仍有
+   十几微步，再往上放大会开始丢精度。 */
+#define PPM_VIRT_JOURNEY         200000L
+
+/* 回绕窗口：LO/HI 是 MicroStepVal(2000) 的整数倍，平移时正弦相位不变。
+   SPAN=2e8 是 2000 的整数倍（100000），相位不出错。 */
+#define PPM_POS_WRAP_LO          100000000L
+#define PPM_POS_WRAP_HI          300000000L
+#define PPM_POS_WRAP_SPAN        200000000L
+#define PPM_POS_START            200000000L   /* 上电基准，两侧各留 1e8 */
 
 void PPM_Init(void);
 void PPM_OnEdge(uint16_t pin);
@@ -109,7 +157,7 @@ extern volatile s32   g_ppmCur1;
 extern volatile s32   g_ppmJny0;
 extern volatile float g_ppmVtg0;
 
-/* 位置回绕次数（窗口 1e8 微步，满速约 200 秒一次，正常试车应恒为 0）。
+/* 位置回绕次数（窗口 2e8 微步，满速约 74 秒一次，正常试车应恒为 0）。
    若"跑一会儿不受控"时它在涨，说明回绕还没处理干净。 */
 extern volatile u16   g_ppmWrap0;
 extern volatile u16   g_ppmWrap1;

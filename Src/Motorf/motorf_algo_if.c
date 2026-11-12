@@ -127,12 +127,12 @@ extern volatile u8  MotorCtrlSource;                 /* 0=TestMotorFucn 统一 /
 /* 1 圈对应的微步数 = MicroStepVal * StepPerRoundVal * (2/3) */
 #define V2_STEP_PER_REV   ((DataTypeMf)MaxMicroStepVal * (DataTypeMf)StepPerRoundVal * (4.0f / 6.0f))
 #define V2_STEP2REV       (1.0f / V2_STEP_PER_REV)
-/* sinadd 的真实语义：每个时基周期(300us)推进的微步数
+/* sinadd 的真实语义：每个时基周期(100us)推进的微步数
  *   MotorPwmOutFunc 每 tick 执行 Pointer += angleSinAdd
  *   => sinadd = v[rev/s] * V2_STEP_PER_REV[微步/rev] * TimerVal[s]
  * 注意：Algorithm.c 的 VRpsTosinadd 用 timermsVal/1000 做系数（相当于"每 30ms 的
  * 微步数"），与实际每 tick 推进差 100 倍，此处按 PWM 层的真实语义换算。 */
-#define V2_SINADD_GAIN    (V2_STEP_PER_REV * (DataTypeMf)TimerVal)     /* = 600000*0.0003 = 180 */
+#define V2_SINADD_GAIN    (V2_STEP_PER_REV * (DataTypeMf)TimerVal)     /* = 600000*0.0001 = 60 */
 #define V2_SINADD2REV(s)  ((DataTypeMf)(s) / V2_SINADD_GAIN)           /* sinadd -> rev/s */
 #define V2_SINADD2RPM(s)  (V2_SINADD2REV(s) * 60.0f)                   /* sinadd -> RPM  */
 /* rad/s -> RPM */
@@ -171,7 +171,7 @@ void MotorfAlgo_Init(void)
 #else
     Motor_InitEx(MOTOR_PLANNER_JERK7);      /* 3 阶 Jerk-limited 7 段 */
 #endif
-    Motor_SetDt((float)TimerVal);           /* 与 TIM1 时基一致 (300us) */
+    Motor_SetDt((float)TimerVal);           /* 与 TIM1 时基一致 (100us) */
 
     for (i = 0; i < MaxNumMotorVal; i++)
     {

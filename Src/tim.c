@@ -458,15 +458,16 @@ void HAL_TIM_Base_MspDeInit(TIM_HandleTypeDef* tim_baseHandle)
 
 /* USER CODE BEGIN 1 */
 
-/* ================= 诊断：300us 控制 tick 间隔记录 =================
+/* ================= 诊断：100us 控制 tick 间隔记录 =================
  * 只读不改控制逻辑。TIM1 的 CNT 自由运行、1us/tick、ARR=0xFFFF，
  * 所以相邻两次 CH2 中断入口的 CNT 差值就是真实中断间隔（含响应延迟），
- * 健康值应恒为 300。抖动若来自时基，这里会立刻暴露。
- * 环形缓冲 256 拍 = 76.8ms 历史，读回一次即可看到波形。 */
+ * 健康值应恒为 100（2026-11-12 由 300us 降为 100us）。抖动若来自时基，
+ * 这里会立刻暴露；若 100us 节拍下中断处理不完，间隔会跳到 200 并计入 bad。
+ * 环形缓冲 256 拍 = 25.6ms 历史，读回一次即可看到波形。 */
 volatile u32 g_tick_cnt     = 0;        /* 累计 tick 数（可算实际频率） */
 volatile u16 g_tick_per_min = 0xFFFFu;  /* 最小间隔 us */
 volatile u16 g_tick_per_max = 0;        /* 最大间隔 us */
-volatile u16 g_tick_per_bad = 0;        /* |间隔-300|>20 的次数 */
+volatile u16 g_tick_per_bad = 0;        /* |间隔-100|>20 的次数 */
 volatile u16 g_ring_per[256];           /* 间隔环形缓冲 */
 volatile s16 g_ring_sa[256];            /* 同一拍的 angleSinAdd（轴1） */
 volatile u16 g_ring_idx = 0;
@@ -485,7 +486,7 @@ static void TickDiag_Sample(void)
 
     if (d < g_tick_per_min)   g_tick_per_min = d;
     if (d > g_tick_per_max)   g_tick_per_max = d;
-    if (d < 280u || d > 320u) g_tick_per_bad++;
+    if (d < 80u || d > 120u) g_tick_per_bad++;
 
     g_ring_per[g_ring_idx] = d;
     g_ring_sa[g_ring_idx]  = (s16)(pMf + 1)->angleSinAdd;

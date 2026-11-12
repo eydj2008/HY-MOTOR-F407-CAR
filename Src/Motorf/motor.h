@@ -187,10 +187,13 @@ extern DataTypeMf TimerVal;
 #define  timermsVal                (MotorTimerVal/1000.0f)        //unit: ms, 300us -> 0.3
 #else
 //---- MCU (Keil / IAR): compile-time constant --------------------------------
-//0.00030 s = 300us.  Override it in the IAR/Keil preprocessor symbols
-//(e.g. TimerVal=((DataTypeMf)0.00010f) for 100us) without touching this file.
+//0.00010 s = 100us（2026-11-12 由 300us 降下来）。节拍越细，同一转速下
+//angleSinAdd（每拍走的微步数）越小，正弦表分辨率越高、低速越平顺。
+//改这里必须同步改 main.c 的 TIM1CCR2_Val（两者一个是模型时间、一个是真实时基），
+//否则实际转速会差 3 倍。同时注意中断耗时：tRunTime[1].RunMaxTime 必须明显
+//小于 100us，否则节拍会丢（看 g_tick_per_bad 是否持续增长）。
 #ifndef  TimerVal
-#define  TimerVal                  ((DataTypeMf)0.00030f)
+#define  TimerVal                  ((DataTypeMf)0.00010f)
 #endif
 #ifndef  MotorTimerVal
 #define  MotorTimerVal             ((u32)(TimerVal*1000000))
