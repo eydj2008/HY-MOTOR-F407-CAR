@@ -145,7 +145,7 @@
 			<member name="unit" type="string">us</member>
 			<member name="period" type="sint32">100</member>
 			<member name="address" type="string">tRunTime[1].RunMaxTime</member>
-			<member name="last_addr" type="uint32">0x2000AA0E</member>
+			<member name="last_addr" type="uint32">0x2000AA26</member>
 			<member name="byte_size" type="sint32">2</member>
 			<member name="description" type="string"/>
 			<member name="comment" type="string"/>
@@ -194,7 +194,7 @@
 			<member name="unit" type="string">us</member>
 			<member name="period" type="sint32">100</member>
 			<member name="address" type="string">tRunTime[1].RunTime</member>
-			<member name="last_addr" type="uint32">0x2000AA0C</member>
+			<member name="last_addr" type="uint32">0x2000AA24</member>
 			<member name="byte_size" type="sint32">2</member>
 			<member name="description" type="string"/>
 			<member name="comment" type="string"/>
@@ -243,7 +243,7 @@
 			<member name="unit" type="string">unit</member>
 			<member name="period" type="sint32">100</member>
 			<member name="address" type="string">tRunTime[2].RunMaxTime</member>
-			<member name="last_addr" type="uint32">0x2000AA12</member>
+			<member name="last_addr" type="uint32">0x2000AA2A</member>
 			<member name="byte_size" type="sint32">2</member>
 			<member name="description" type="string"/>
 			<member name="comment" type="string"/>
@@ -586,7 +586,7 @@
 			<member name="unit" type="string">unit</member>
 			<member name="period" type="sint32">100</member>
 			<member name="address" type="string">tRunTime[2].RunTime</member>
-			<member name="last_addr" type="uint32">0x2000AA10</member>
+			<member name="last_addr" type="uint32">0x2000AA28</member>
 			<member name="byte_size" type="sint32">2</member>
 			<member name="description" type="string"/>
 			<member name="comment" type="string"/>
@@ -1094,11 +1094,11 @@
 			<member name="enum" type="string"/>
 			<member name="show_as" type="sint32">4</member>
 			<member name="show_val" type="sint32">1</member>
-			<member name="show_max" type="sint32">0</member>
+			<member name="show_max" type="sint32">1</member>
 			<member name="show_min" type="sint32">0</member>
 			<member name="show_num_fixed_digs" type="sint32">2147483647</member>
 			<member name="show_num_lzero_fill" type="sint32">0</member>
-			<member name="show_num_afp_digs" type="sint32">2</member>
+			<member name="show_num_afp_digs" type="sint32">1</member>
 			<member name="show_num_exp" type="sint32">0</member>
 			<member name="show_ascii_zterm" type="sint32">0</member>
 			<member name="show_ascii_rev" type="sint32">0</member>
