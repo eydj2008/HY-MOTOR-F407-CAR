@@ -2,6 +2,7 @@
 //#include "stm32f4xx_hal.h"
 #include "motor.h"
 #include "motor3.h"
+#include "algorithm.h"
 #include "hardware.h"
 #include "ppm_ctrl.h"
 //#include "extern.h"
@@ -694,11 +695,18 @@ typedef struct
     volatile u32 edges;        /* 累计边沿数（任何一个边沿都算），用来判定中断是否进 */
     volatile u8  started;      /* 已收到过上升沿 */
     volatile u32 lastMs;       /* 最近一次有效脉宽时间 */
+    volatile u16 w1;           /* 中值滤波：前 1 帧有效脉宽 */
+    volatile u16 w2;           /* 中值滤波：前 2 帧有效脉宽 */
+    volatile u8  wN;           /* 已累计的有效样本数(0..2) */
 } PpmCh_t;
 
 static PpmCh_t s_ppm[2];
+#if !PPM_VELOCITY_CTRL
 static s32     s_pos[2];
+#endif
+#if !PPM_VELOCITY_CTRL
 static u16     s_idleCnt[2];    /* 停止保持计数，用于停稳后归零位置基准 */
+#endif
 static u16     s_tao[2];
 static u8      s_ppmInited;
 
@@ -727,6 +735,9 @@ volatile s32   g_ppmCur0;
 volatile s32   g_ppmCur1;
 volatile s32   g_ppmJny0;
 volatile float g_ppmVtg0;
+volatile float g_ppmVtrue0;
+volatile u16   g_ppmTrace[512];
+volatile u16   g_ppmTraceIdx;
 /* 调试直驱：非 0 时无视遥控器，用该值(-1000..+1000)当油门、转向固定 0。
    仅用于台架自检，正常使用保持 0。用 s32 独立成字，避免被相邻变量的
    32 位合并写入清掉（调试器只能按 32 位字写）。 */
@@ -772,32 +783,31 @@ void PPM_Init(void)
     gi.Speed = GPIO_SPEED_FREQ_LOW;
     HAL_GPIO_Init(PPM_GPIO_PORT, &gi);
 
-    /* 优先级 4：高于 FreeRTOS configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY(5)，
-       避免 RTOS 临界区屏蔽边沿、把脉宽测量拉偏。ISR 内不调用任何 RTOS API。 */
-    HAL_NVIC_SetPriority(EXTI2_IRQn, 4, 0);
+    /* 优先级 0（最高，高于 SysTick 的 1）：ISR 入口用 TIM8->CNT 读时间戳，
+       若被 SysTick/串口等抢占，读到的 now 会晚几~十几 us，脉宽就带上抖动，
+       解码后的杆量跟着跳（转向时表现为内侧轮跑一下停一下）。ISR 内不调用
+       任何 RTOS API，可以放在最高优先级。 */
+    HAL_NVIC_SetPriority(EXTI2_IRQn, 0, 0);
     HAL_NVIC_EnableIRQ(EXTI2_IRQn);
-    HAL_NVIC_SetPriority(EXTI3_IRQn, 4, 0);
+    HAL_NVIC_SetPriority(EXTI3_IRQn, 0, 0);
     HAL_NVIC_EnableIRQ(EXTI3_IRQn);
 
-    /* ---- 位置基准重设 ------------------------------------------------
-       库的绝对位置从 0 开始。若把目标直接放到离 0 很远的基准点，库会把
-       「当前位置 0 -> 目标」当成一次长距离定位，上电先猛跑一段。这里把
-       currPos / userPos / lastUserPos 一起搬到基准点，起点和目标重合，
-       静止起步。基准点取 MicroStepVal 的整数倍，正弦相位不变。 */
+    /* ---- PPM 轴初始化 ---------------------------------------------------
+       公共部分：Journey / 最高速 / ACC / JERK；
+       控制方式由 PPM_VELOCITY_CTRL 选：
+         1 = 速度模式（EnPosMode=0，库内 SpeedMode 接管，只给 Vtarget）
+         0 = 绝对位置模式（基准点设在 PPM_POS_START，目标与当前位置重合） */
     for (i = 0; i < MaxNumMotorVal; i++)
     {
         s_tao[i] = PPM_TAO_MIN;
+#if !PPM_VELOCITY_CTRL
         s_pos[i] = PPM_POS_START;
+#endif
 
         /* 连续旋转不需要真实行程：Journey 放大到 PPM_VIRT_JOURNEY(200000)，
            坐标范围 = MicroStepVal(2000)*200000 = 4e8 微步，270 RPM 下约 74 秒
            才碰到边界，正常试车触发不到回绕（回绕仅作安全网）。 */
         (pMf + i)->Journey     = PPM_VIRT_JOURNEY;
-
-        (pMf + i)->currPos    = s_pos[i];
-        (pMf + i)->userPos    = s_pos[i];
-        (pMf + i)->lastUserPos = s_pos[i];
-        (pMf + i)->userPosGap = 0;
 
         /* PPM 模式的最高轮速：直接改库的目标速度，不动 set.Vtarget，
            免得连带改掉 TestMotorFucn 的测试斜坡（共享 profile 保持 100 RPM）。 */
@@ -813,14 +823,59 @@ void PPM_Init(void)
         (pMf + i)->Jerk1In    = (pMf + i)->Jerk1Max;
         (pMf + i)->Jerk2In    = (pMf + i)->Jerk2Max;
 
+        /* Vtrue 显示符号：乘上安装方向后，前进时左右轮 Vtrue 同为正、后退同为负
+           （背对背电机电气方向本来相反，不映射的话前进会一正一负） */
+        (pMf + i)->VtrueSign = (i == 0) ? (DataTypeMf)PPM_DIR_M1 : (DataTypeMf)PPM_DIR_M2;
+
+#if PPM_VELOCITY_CTRL
+        /* 速度模式：EnPosMode=0，初始目标速度 0，由库 SpeedMode 接管 */
+        MotorfSpeedControlFunc(i, 0.0f);
+#else
+        (pMf + i)->currPos    = s_pos[i];
+        (pMf + i)->userPos    = s_pos[i];
+        (pMf + i)->lastUserPos = s_pos[i];
+        (pMf + i)->userPosGap = 0;
+
         /* 绝对位置模式会跳过 MotorfDmxControlFunc()，那里才把 VSetTarget /
            Jerk*Max 拷进 Vtarget / Jerk*In。不补种的话 Vtarget 恒为 0，
            速度曲线输出 0 —— 目标在变但电机不动。这里无条件种一次。 */
         (pMf + i)->Vtarget = (pMf + i)->VSetTarget;
 
         MotorfControlFunc(i, s_pos[i]);
+#endif
     }
     s_ppmInited = 1;
+}
+
+/* ============================ 速度模式控制接口 ============================
+   把指定轴切到速度模式（EnPosMode=0）并给目标速度 vtarget（rad/s，正=cw，负=ccw）。
+   库内（SpeedMode.c + MotorfLegacy_TimerTick）每拍：
+       Vcurr/Accel 从 v/a 回填 → MotorSpeedStartBrakeFunc 算状态与 t1..t7
+       → DriverSpeedCurvesFunc 推进 7 段速度曲线 → angleSinAdd → PWM。
+   ACC/JERK 用 PPM_Init 设好的 maxAccHard / Jerk*Max。 */
+u16 MotorfSpeedControlFunc(u16 num, float vtarget)
+{
+    Motorf_type *p = pMf + num;
+
+    if (p->EnPosMode)                  /* 位置模式 -> 速度模式：清掉位置环状态 */
+    {
+        p->EnPosMode = 0;
+        p->userPos   = p->currPos;
+        p->status    = stop;
+        p->mdt       = md0;
+        p->a         = 0.0f;
+        p->v0        = C_VminVal;
+        p->Vcurr     = 0.0f;
+        p->Accel     = 0.0f;
+        p->WillBackFlag   = 0;
+        p->s32lastVtarget = 0;
+    }
+
+    p->Vtarget = (DataTypeMf)vtarget;
+    p->Jerk1In = p->Jerk1Max;
+    p->Jerk2In = p->Jerk2Max;
+
+    return 0;
 }
 
 void PPM_OnEdge(uint16_t pin)
@@ -847,7 +902,27 @@ void PPM_OnEdge(uint16_t pin)
         if (w >= (PPM_US_MIN - PPM_US_MARGIN) &&
             w <= (PPM_US_MAX + PPM_US_MARGIN))
         {
-            c->widthUs = w;
+            /* 3 帧中值滤波：剔除单帧脉宽尖峰（边沿竞争/抢占造成的错读），
+               真实摇杆变化延迟最多 1 帧(15ms)，手感无感。 */
+            u16 med = w;
+            if (c->wN == 0u)
+            {
+                c->w1 = w;  c->w2 = w;  c->wN = 1u;
+            }
+            else if (c->wN == 1u)
+            {
+                c->w2 = w;  c->wN = 2u;  med = c->w1;
+            }
+            else
+            {
+                u16 a = c->w1, b = c->w2;
+                if ((a <= b && b <= w) || (w <= b && b <= a))        med = b;
+                else if ((b <= a && a <= w) || (w <= a && a <= b))   med = a;
+                else                                                  med = w;
+                c->w1 = b;
+                c->w2 = w;
+            }
+            c->widthUs = med;
             c->lastMs  = HAL_GetTick();
         }
     }
@@ -875,10 +950,33 @@ static s16 PPM_Normalise(u16 us)
     return (s16)(d * 2);                        /* +-500us -> +-1000 */
 }
 
+/* 单轮指令死区 + 滞环：打舵时内侧轮指令可能沿混控斜坡在 0 附近抖动/反复过零，
+   SpeedMode 每过一次零都要减速到 0 再反向启动，表现为「跑一下停一下」。
+   这里对小指令做个带滞环的死区：
+     - 从 0 起步，或从 + 翻到 - 时，|cmd| 必须 >= PPM_WHEEL_START_CMD 才放行
+     - 已经在转，只要 |cmd| >= PPM_WHEEL_STOP_CMD 就保持（允许低速细调）
+   信号彻底回中就立即归 0，不影响松杆停机。 */
+static s16 s_lastWheelCmd[2];
+
+static s16 PPM_WheelDeadband(s16 cmd, u8 i)
+{
+    s16 mag  = (cmd < 0) ? (s16)(-cmd) : cmd;
+    s16 prev = s_lastWheelCmd[i];
+    s16 need = PPM_WHEEL_STOP_CMD;
+
+    if (prev == 0 || ((cmd > 0) != (prev > 0)))   /* 静止起步 / 过零换向 */
+        need = PPM_WHEEL_START_CMD;
+
+    if (mag < need)  cmd = 0;
+    s_lastWheelCmd[i] = cmd;
+    return cmd;
+}
+
 /* 把一段行程归零：所有绝对位置量一起搬到基准点，正弦相位 Pointer 不动
    （Pointer 是库自己按 angleSinAdd 累加的，跟 currPos 无关）。
    效果等价于「停车时把当前位置和目标位置清 0」，但位置环看不到一次大跳变，
    不会像直接写 0 那样被判成"操作者突然反向打满"而刹车。 */
+#if !PPM_VELOCITY_CTRL
 static void PPM_ResetPos(u8 i)
 {
     Motorf_type *p = pMf + i;
@@ -891,12 +989,14 @@ static void PPM_ResetPos(u8 i)
     p->userPosGap   = 0;
     p->lastPosGap   = 0;
 }
+#endif
 
 /* 目标位置接近窗口边界时整体平移坐标系（等价于「行程快满就清零」，但位置环
    看不到跳变）。
    要点：凡是「绝对位置量」都必须一起平移，否则节拍里的 incUserPos = userPos -
    lastUserPos 会看到 2e8 的假跳变，把它当成人突然反向打满 → 刹车/反转，
    表现就是「跑一会儿就不受控」。userPosGap / lastPosGap 是差值，不用动。 */
+#if !PPM_VELOCITY_CTRL
 static void PPM_WrapIfNeeded(u8 i)
 {
     Motorf_type *p = pMf + i;
@@ -916,6 +1016,7 @@ static void PPM_WrapIfNeeded(u8 i)
     if (i == 0)  g_ppmWrap0++;
     else         g_ppmWrap1++;
 }
+#endif
 
 /* 低速平方降流：I = MIN + (MAX-MIN)*(v/VREF)^2 ；停机用独立保持电流 */
 static void PPM_UpdateCurrent(void)
@@ -1062,12 +1163,30 @@ void PPM_CtrlTask1ms(void)
         }
     }
 
+    /* 单轮指令滞环：抑制转向时内侧轮在 0 附近抖动导致的跑停抖动 */
+    l = PPM_WheelDeadband(l, 0);
+    r = PPM_WheelDeadband(r, 1);
+
     /* 归一化量 -1000..+1000 -> 百分比 -100.0%..+100.0% */
     g_ppmThPct = (float)th / 10.0f;
     g_ppmStPct = (float)st / 10.0f;
     g_ppmLpct  = (float)l  / 10.0f;
     g_ppmRpct  = (float)r  / 10.0f;
 
+#if PPM_VELOCITY_CTRL
+    /* ---- 速度模式：l/r(-1000..+1000) -> 目标速度 rad/s -> MotorfSpeedControlFunc ----
+       前进/后退 = 目标速度符号；转向 = 左右速度差（由上面混控算好）。
+       库内 SpeedMode 只控速度：不再需要位置目标 / LEAD / 停车归零。 */
+    for (i = 0; i < MaxNumMotorVal; i++)
+    {
+        s32   cmd = (i == 0) ? (s32)(PPM_DIR_M1 * (s32)l)
+                             : (s32)(PPM_DIR_M2 * (s32)r);
+        float vtg = (float)cmd / 1000.0f
+                  * (float)(PPM_MAX_RPM * MOTOR_PROFILE_RPM2RADS);
+
+        MotorfSpeedControlFunc(i, vtg);
+    }
+#else
     for (i = 0; i < MaxNumMotorVal; i++)
     {
         Motorf_type *p   = pMf + i;
@@ -1132,6 +1251,7 @@ void PPM_CtrlTask1ms(void)
         PPM_WrapIfNeeded(i);
         MotorfControlFunc(i, s_pos[i]);
     }
+#endif
 
     /* 位置环自检：电机不动时先看 status 是否卡在非 stop、currPos 有没有变化 */
     g_ppmStat0 = (u16)(pMf + 0)->status;
@@ -1140,6 +1260,28 @@ void PPM_CtrlTask1ms(void)
     g_ppmCur1  = (pMf + 1)->currPos;
     g_ppmJny0  = (pMf + 0)->Journey;
     g_ppmVtg0  = (float)(pMf + 0)->Vtarget;
+    g_ppmVtrue0 = (float)(pMf + 0)->Vtrue;
+    {
+        /* 调试波形：油门从非零回到 0 的那一刻起，线性记录 512 点 @2ms（1.024s），
+           录满冻结（不再覆盖），方便 ST-LINK 事后读回看减速曲线。 */
+        static u8  s_trDiv, s_rec, s_wasGo;
+        static u16 s_recN;
+        if (g_ppmTestCmd != 0)
+        {
+            s_wasGo = 1; s_rec = 0; s_recN = 0;
+        }
+        else if (s_wasGo)
+        {
+            s_wasGo = 0; s_rec = 1; s_recN = 0;
+        }
+        if (s_rec && ((++s_trDiv & 1u) == 0u))
+        {
+            u16 val = (u16)(s16)(g_ppmVtrue0 * 10.0f);   /* 有符号 s16 (Vtrue×10)，正=cw 负=ccw */
+            g_ppmTrace[s_recN] = val;
+            if (++s_recN >= 512u) { s_rec = 0; }
+            g_ppmTraceIdx = s_recN;
+        }
+    }
 
     PPM_UpdateCurrent();
 }

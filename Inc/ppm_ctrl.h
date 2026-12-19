@@ -1,4 +1,4 @@
-#ifndef __PPM_CTRL_H_
+﻿#ifndef __PPM_CTRL_H_
 #define __PPM_CTRL_H_
 
 #include "main.h"
@@ -75,10 +75,10 @@
    算下来满速相电流翻倍。注意 42 步进额定一般 1.5~2A，100% 已到顶：
    发热会明显上升，且磁路饱和后高速反而更容易丢步 —— 若加了电流仍丢步，
    说明是电压/转速问题而不是电流不足，应把 TAO_MAX 退回 70~80。 */
-#define PPM_TAO_MIN              40
-#define PPM_TAO_MAX              100
-#define PPM_TAO_HOLD             90
-#define PPM_TAO_VREF             130          /* angleSinAdd 归一化基准（100us 节拍下 130RPM≈130） */
+#define PPM_TAO_MIN              20
+#define PPM_TAO_MAX              50
+#define PPM_TAO_HOLD             45
+#define PPM_TAO_VREF             110          /* angleSinAdd 归一化基准（100us 节拍下 110RPM≈110） */
 #define PPM_TAO_SMOOTH           4            /* 一阶平滑分母，越大越缓 */
 
 /* 电机安装方向：左右电机背对背，前进时一台正转一台反转。
@@ -87,6 +87,19 @@
    2026-11-12 实测：原来 (+1,-1) 时前后和左右都是反的，整体改到 (-1,+1)。 */
 #define PPM_DIR_M1               (-1)         /* 左电机 */
 #define PPM_DIR_M2               (+1)         /* 右电机（背对背，与 M1 相反） */
+
+/* 控制方式（2026-12 新增速度模式）：
+   1 = 速度模式：库内 SpeedMode（EnPosMode=0），PPM 直接给左右轮目标速度 rad/s，
+       不看位置目标；前进/后退=速度符号，转向=左右速度差（混控逻辑不变）。
+   0 = 旧的绝对位置模式（Vtarget + 位置目标跟随 LEAD）。 */
+#define PPM_VELOCITY_CTRL         1
+
+/* 单轮指令死区/滞环（单位同杆量 1000=100%）：抑制打舵时内侧轮指令在 0 附近
+   抖动/反复过零造成的"跑一下停一下"。停机门限对应约 2.75RPM，起步门限约 5.5RPM
+   （略大于 MinSinAddVal 的 5RPM 最小刻度）；从 0 起步或反向需要更大指令，
+   运行中只要大于停机门限就继续。 */
+#define PPM_WHEEL_STOP_CMD        25
+#define PPM_WHEEL_START_CMD       50
 
 /* 转向混控方式：
    1 = 原地打舵一正一反，行驶中只加速外侧（不减速）—— 当前使用
@@ -156,6 +169,9 @@ extern volatile s32   g_ppmCur0;
 extern volatile s32   g_ppmCur1;
 extern volatile s32   g_ppmJny0;
 extern volatile float g_ppmVtg0;
+extern volatile float g_ppmVtrue0;   /* M1 的 Vtrue（RPM，正=cw 负=ccw；停机应=0） */
+extern volatile u16   g_ppmTrace[512];   /* 调试波形：M1 Vtrue×10（s16，带符号），每 2ms 一点（512 点=1.024s） */
+extern volatile u16   g_ppmTraceIdx;
 
 /* 位置回绕次数（窗口 2e8 微步，满速约 74 秒一次，正常试车应恒为 0）。
    若"跑一会儿不受控"时它在涨，说明回绕还没处理干净。 */
@@ -168,5 +184,7 @@ extern volatile s32   g_ppmTestCmd;
 
 /* 由 MOTORF_Core 库提供（绝对位置，1 微步分辨率） */
 extern u16 MotorfControlFunc(u16 num, s32 posStep);
+/* 速度模式：给目标速度 rad/s（正=cw，负=ccw）。内部把 EnPosMode 清 0 切到速度模式 */
+extern u16 MotorfSpeedControlFunc(u16 num, float vtarget);
 
 #endif

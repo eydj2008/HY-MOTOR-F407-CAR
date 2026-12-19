@@ -17,8 +17,17 @@ typedef enum eMotor
     willbak, //6    //待反转
     constant,//7    //恒速
     error,   //8
-    reset    //9
+    reset,   //9
+    willInvert //10 速度模式：待反转（速度降到最低后再反方向）
 } M_type;
+
+/* 速度模式状态机输入（SpeedMode.c 的 Motor_Mdt_startbrakeFunc 用） */
+typedef enum eMstart
+{
+    motor_start = 0,    // 启动/加速：md0 -> md1
+    motor_brake,        // 减速/制动：md1/md2 -> md3，md4 -> md5
+    motor_invert        // 反转：md0 直接 md1 并置 add
+} Mstart_type;
 
 //-----------------------------------------------------------------------------------------------------
 typedef enum eMt
@@ -134,6 +143,19 @@ typedef struct tMotorf
     //s32 VBrake;   //制动速度  每次可能不同
     DataTypeMf  Vlast;    //上次的速度
 
+    /* ---- 速度模式（SpeedMode.c / 2026-12 新增）----
+       Vcurr/Accel 每拍由 MotorfLegacy_TimerTick 从 v / a 回填，供速度状态机比较；
+       s32V* 是 ×100 定点化的中间量（便于 FreeMASTER 看）；
+       EncoderSpeedRpm/EncoderRpmAbs 仅在 EncoderFlag=1 时由 EncoderSpeedFunc 更新。 */
+    DataTypeMf Vcurr;          // 当前速度 rad/s
+    DataTypeMf Accel;          // 当前加速度 rad/s^2
+    s32  s32Vtarget;           // Vtarget × 100
+    s32  s32Vcurr;             // Vcurr × 100（ccw 时为负）
+    s32  s32Vgap;              // s32Vtarget - s32Vcurr
+    s32  s32lastVtarget;       // 上一拍 s32Vtarget
+    s16  EncoderSpeedRpm;      // 编码器测速 RPM（带符号）
+    s16  EncoderRpmAbs;        // 编码器测速绝对值
+
     DataTypeMf t;
     DataTypeMf t1;           //a++
     DataTypeMf t2;           //a
@@ -179,6 +201,11 @@ typedef struct tMotorf
     u16  VMaxControl;     //电机最大速度控制
     u32 pwmmax;          //PWM
 
+
+    /* Vtrue 显示符号：1=按电机电气方向(cw+/ccw-)，-1=取反。
+       应用层按电机安装方向设置（PPM 模式 = PPM_DIR_Mx），
+       让左右轮 Vtrue 的符号都跟「整车前进/后退」一致；0 按 1 处理。 */
+    DataTypeMf VtrueSign;
 
 } Motorf_type;
 

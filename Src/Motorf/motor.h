@@ -241,6 +241,13 @@ extern DataTypeMf TimerVal;
 //实际限速  变细分法    add决定最大 最小 细分数
 //#define    MaxMicroPerStep           3                                      //变细分法 每步的细分数 决定最高速度
 #define    MinSinAddVal              ((s32)   5  )                          //7 最小速度 2560	3   3.516998828 RPM
+/* 速度模式（SpeedMode.c）开关与参数 */
+#ifndef  MOTOR_VELOCITY_MODE_VAL
+#define  MOTOR_VELOCITY_MODE_VAL  1
+#endif
+#ifndef  StartRpmVal
+#define  StartRpmVal              15     /* 速度模式丢步检测门槛 [RPM] */
+#endif
 #define    MaxSinAddVal              ((s32)  1800 )    //最大速度 300 333 RPM   /*4/6/8 则为8细分  MicroStepVal/MaxMicroPerStep
 
 
