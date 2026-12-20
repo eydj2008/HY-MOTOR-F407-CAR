@@ -1036,8 +1036,14 @@ static void PPM_UpdateCurrent(void)
         if (p->status == stop)
             target = PPM_TAO_HOLD;
         else
+        {
             target = (u16)(PPM_TAO_MIN +
                     (PPM_TAO_MAX - PPM_TAO_MIN) * r * r);
+            /* 地板：运行电流不低于保持电流。平方曲线在低速段只剩 20~30%，
+               比静止时的 HOLD(45%) 还小 —— 起步/转向内侧轮/原地转刚一动就
+               掉电流，扭矩反而比停着时低，表现为低速不走、转向堵转。 */
+            if (target < PPM_TAO_HOLD)  target = PPM_TAO_HOLD;
+        }
 
         s_tao[i] = (u16)(((u32)s_tao[i] * (PPM_TAO_SMOOTH - 1) + target)
                          / PPM_TAO_SMOOTH);
@@ -1122,11 +1128,17 @@ void PPM_CtrlTask1ms(void)
         s32 dirTh = (th < 0) ? -1 : 1;      /* 油门方向，th=0 时算前进 */
         s32 drag  = 0;
         s32 out, inn;
+        s32 stEff;
+
+        /* 转向差速增益：只加速外侧时差速量只有对称差速的一半，乘 PPM_STEER_GAIN%
+           把打舵力度补回来（上限仍是满量程 1000，原地转两侧对称）。 */
+        stEff = (s32)stMag * (s32)PPM_STEER_GAIN / 100;
+        if (stEff > 1000)  stEff = 1000;
 
         if (ath < (s16)PPM_PIVOT_RAMP)
-            drag = (s32)stMag * (s32)((s16)PPM_PIVOT_RAMP - ath) / (s32)PPM_PIVOT_RAMP;
+            drag = stEff * (s32)((s16)PPM_PIVOT_RAMP - ath) / (s32)PPM_PIVOT_RAMP;
 
-        out = (s32)th + dirTh * (s32)stMag;     /* 外侧轮：在油门方向上再加一档 */
+        out = (s32)th + dirTh * stEff;          /* 外侧轮：在油门方向上再加一档 */
         inn = (s32)th - drag;                   /* 内侧轮：原地时让到反方向 */
 
         if (out > 1000)                         /* 前进方向顶到满速 */
